@@ -43,9 +43,28 @@ pub struct ShredArrival {
     pub source: &'static str,
     pub slot: u64,
     pub idx: u32,
+    /// Coding (parity) shred. Data and coding shreds number their indexes
+    /// separately, so `(slot, idx)` alone names two different shreds.
+    pub is_code: bool,
     pub recv_ns: u64,
     /// Source IPv4 as `u32::from(Ipv4Addr)`. Zero if unavailable.
     pub src_ip: u32,
+}
+
+/// One shred: `(slot, index, is_code)`.
+type ShredKey = (u64, u32, bool);
+type ArrivalMap = DashMap<ShredKey, ShredFirstArrival>;
+
+/// Drop entries inserted at or before `cutoff_ns`, crediting their publisher
+/// wins first. The eviction thread runs this every 5 s; tests call it too.
+fn expire(arrivals: &ArrivalMap, cutoff_ns: u64, mode: RaceMode, pub_tracker: &PublisherTracker) {
+    arrivals.retain(|&(slot, _, _), v| {
+        if v.inserted_ns > cutoff_ns {
+            return true;
+        }
+        v.settle(slot, mode, pub_tracker);
+        false
+    });
 }
 
 /// How shred arrivals are matched into races. See the module docs.
@@ -390,7 +409,7 @@ pub struct ShredPairSnapshot {
 
 pub struct ShredRaceTracker {
     tx: Sender<ShredArrival>,
-    arrivals: Arc<DashMap<(u64, u32), ShredFirstArrival>>,
+    arrivals: Arc<ArrivalMap>,
     pairs: Arc<DashMap<(&'static str, &'static str), Arc<ShredPairMetrics>>>,
     /// Distinct `(slot, idx)` arrivals per source that entered the race map.
     seen: Arc<DashMap<&'static str, AtomicU64>>,
@@ -412,7 +431,7 @@ impl ShredRaceTracker {
         mode: RaceMode,
     ) -> Arc<Self> {
         let (tx, rx) = bounded::<ShredArrival>(4096);
-        let arrivals: Arc<DashMap<(u64, u32), ShredFirstArrival>> = Arc::new(DashMap::new());
+        let arrivals: Arc<ArrivalMap> = Arc::new(DashMap::new());
         let pairs: Arc<DashMap<(&'static str, &'static str), Arc<ShredPairMetrics>>> =
             Arc::new(DashMap::new());
         let seen: Arc<DashMap<&'static str, AtomicU64>> = Arc::new(DashMap::new());
@@ -448,13 +467,7 @@ impl ShredRaceTracker {
             .spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 let cutoff_ns = metrics::now_ns().saturating_sub(10_000_000_000);
-                arrivals_evict.retain(|&(slot, _), v| {
-                    if v.inserted_ns > cutoff_ns {
-                        return true;
-                    }
-                    v.settle(slot, mode, &pub_evict);
-                    false
-                });
+                expire(&arrivals_evict, cutoff_ns, mode, &pub_evict);
             })
             .expect("failed to spawn shred-race-evict");
 
@@ -538,7 +551,7 @@ impl ShredRaceTracker {
 
 /// Everything the processing thread needs, so tests can drive it directly.
 struct RaceState<'a> {
-    arrivals: &'a DashMap<(u64, u32), ShredFirstArrival>,
+    arrivals: &'a ArrivalMap,
     pairs: &'a DashMap<(&'static str, &'static str), Arc<ShredPairMetrics>>,
     seen: &'a DashMap<&'static str, AtomicU64>,
     pub_tracker: &'a PublisherTracker,
@@ -578,6 +591,7 @@ impl RaceState<'_> {
             source,
             slot,
             idx,
+            is_code,
             recv_ns,
             src_ip,
         } = arrival;
@@ -591,7 +605,7 @@ impl RaceState<'_> {
         }
 
         use dashmap::mapref::entry::Entry;
-        match self.arrivals.entry((slot, idx)) {
+        match self.arrivals.entry((slot, idx, is_code)) {
             Entry::Occupied(mut e) => {
                 // All expected sources already delivered — retransmission guard.
                 if e.get().arrivals.len() >= e.get().expected {
@@ -652,7 +666,7 @@ mod tests {
     use super::*;
 
     struct Harness {
-        arrivals: DashMap<(u64, u32), ShredFirstArrival>,
+        arrivals: ArrivalMap,
         pairs: DashMap<(&'static str, &'static str), Arc<ShredPairMetrics>>,
         seen: DashMap<&'static str, AtomicU64>,
         pub_tracker: Arc<PublisherTracker>,
@@ -673,6 +687,17 @@ mod tests {
         }
 
         fn arrive(&self, source: &'static str, idx: u32, recv_ns: u64) {
+            self.arrive_with(source, idx, false, recv_ns, 1_000);
+        }
+
+        fn arrive_with(
+            &self,
+            source: &'static str,
+            idx: u32,
+            is_code: bool,
+            recv_ns: u64,
+            now: u64,
+        ) {
             let state = RaceState {
                 arrivals: &self.arrivals,
                 pairs: &self.pairs,
@@ -685,18 +710,16 @@ mod tests {
                 source,
                 slot: 1,
                 idx,
+                is_code,
                 recv_ns,
                 src_ip: ip_of(source),
             };
-            state.process(arrival, 1_000);
+            state.process(arrival, now);
         }
 
-        /// What the eviction thread does to every entry once it expires.
+        /// The eviction thread's pass, with every entry old enough to go.
         fn expire_all(&self) {
-            self.arrivals.retain(|&(slot, _), v| {
-                v.settle(slot, self.mode, &self.pub_tracker);
-                false
-            });
+            expire(&self.arrivals, u64::MAX, self.mode, &self.pub_tracker);
         }
 
         fn wins_of(&self, source: &'static str) -> u64 {
@@ -806,10 +829,56 @@ mod tests {
         };
         tracker.publisher_tracker.record_arrival(ip_of("full-a"), 1);
         e.settle(7, RaceMode::Pairwise, &tracker.publisher_tracker);
-        tracker.arrivals.insert((7, 0), e);
+        tracker.arrivals.insert((7, 0, false), e);
         tracker.settle_pending();
         tracker.settle_pending();
         assert_eq!(tracker.ip_snapshots()[0].wins, 1);
+    }
+
+    #[test]
+    fn expiry_keeps_entries_newer_than_the_cutoff() {
+        let h = Harness::new(3, RaceMode::Pairwise);
+        h.arrive("full-a", 0, MS);
+        h.arrive("full-b", 0, 2 * MS);
+        // Inserted at now = 1_000 ns: a cutoff before that keeps it.
+        expire(&h.arrivals, 999, h.mode, &h.pub_tracker);
+        assert_eq!(h.arrivals.len(), 1);
+        assert_eq!(h.wins_of("full-a"), 0);
+        expire(&h.arrivals, 1_000, h.mode, &h.pub_tracker);
+        assert_eq!(h.arrivals.len(), 0);
+        assert_eq!(h.wins_of("full-a"), 1);
+    }
+
+    #[test]
+    fn stale_entry_credits_its_win_before_it_is_dropped() {
+        let h = Harness::new(3, RaceMode::Pairwise);
+        h.arrive("full-a", 0, MS);
+        h.arrive("full-b", 0, 2 * MS);
+        // The third feed shows up more than 10 s after the entry was made,
+        // before the eviction thread got to it.
+        h.arrive_with("partial", 0, false, 3 * MS, 1_000 + 10_000_000_000);
+        assert_eq!(h.arrivals.len(), 0);
+        assert_eq!(h.wins_of("full-a"), 1);
+        assert_eq!(h.pair("full-a", "full-b").total_matched, 1);
+    }
+
+    #[test]
+    fn data_and_coding_shreds_with_the_same_index_are_different_shreds() {
+        let h = Harness::new(2, RaceMode::Pairwise);
+        // Feed a sends data shred 5, feed b coding shred 5: no race.
+        h.arrive_with("a", 5, false, MS, 1_000);
+        h.arrive_with("b", 5, true, 2 * MS, 1_000);
+        assert!(h.pairs.is_empty());
+        // Each feed carrying both kinds counts two shreds, and each kind races
+        // only its own kind.
+        h.arrive_with("a", 5, true, 3 * MS, 1_000);
+        h.arrive_with("b", 5, false, 4 * MS, 1_000);
+        let p = h.pair("a", "b");
+        assert_eq!(p.total_matched, 2);
+        assert_eq!(p.a_shreds_seen, 2);
+        assert_eq!(p.b_shreds_seen, 2);
+        assert_eq!(p.a_wins, 1);
+        assert_eq!(p.b_wins, 1);
     }
 
     #[test]

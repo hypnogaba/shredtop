@@ -295,8 +295,11 @@ impl ShredReceiver {
         capture_tx: Option<Sender<CaptureEvent>>,
     ) -> Result<Self> {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.set_reuse_address(true)?;
-        // No SO_REUSEPORT — exclusive bind to this address.
+        // Neither SO_REUSEPORT nor SO_REUSEADDR: the bind must fail with
+        // EADDRINUSE while another program holds the port. With SO_REUSEPORT
+        // the kernel splits the datagrams between the sockets; with
+        // SO_REUSEADDR on both sides Linux hands every datagram to the newest
+        // socket, so one program silently gets nothing.
         // No multicast group join — unicast only.
 
         let bind_ip: Ipv4Addr = addr.parse().unwrap_or(Ipv4Addr::UNSPECIFIED);
@@ -488,6 +491,8 @@ impl ShredReceiver {
 
                 // Shred race: parse (slot, shred_index) from the shred header.
                 // Layout: bytes 65–72 = slot (u64 LE), 73–76 = shred_index (u32 LE).
+                // Data and coding shreds have separate index spaces, so the
+                // race key also carries `is_code`.
                 if len >= 77 {
                     if let Some(ref rtx) = self.race_tx {
                         let slot = u64::from_le_bytes(pkts[i][65..73].try_into().unwrap());
@@ -496,6 +501,7 @@ impl ShredReceiver {
                             source: self.metrics.name,
                             slot,
                             idx,
+                            is_code,
                             recv_ns: ts,
                             src_ip,
                         });
@@ -586,6 +592,7 @@ impl ShredReceiver {
                         source: self.metrics.name,
                         slot,
                         idx,
+                        is_code,
                         recv_ns: ts,
                         src_ip,
                     });
@@ -953,14 +960,63 @@ mod tests {
             .expect("bind 127.0.0.2");
         let mut pkt = vec![0u8; 1228];
         pkt[64] = 0xa5; // legacy data shred variant, passes the receiver's sanity check
-        let arrival = loop {
-            sender
-                .send_to(&pkt, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
-                .unwrap();
-            if let Ok(a) = race_rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                break a;
-            }
-        };
+                        // UDP can drop a packet, so resend a few times, but give up after
+                        // ~5 s instead of hanging CI if the receiver never reports one.
+        let arrival = (0..25)
+            .find_map(|_| {
+                sender
+                    .send_to(&pkt, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                    .unwrap();
+                race_rx
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    .ok()
+            })
+            .expect("receiver reported no shred arrival within 5 s");
         assert_eq!(Ipv4Addr::from(arrival.src_ip), Ipv4Addr::new(127, 0, 0, 2));
+    }
+
+    fn unicast_receiver_on(port: u16) -> Result<ShredReceiver> {
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        ShredReceiver::new_generic_unicast(
+            "127.0.0.1",
+            port,
+            tx,
+            SourceMetrics::new("port-test", false),
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// A socket that sets SO_REUSEADDR, like many listeners do.
+    fn reuseaddr_socket(port: u16) -> std::io::Result<Socket> {
+        let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        s.set_reuse_address(true)?;
+        s.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into())?;
+        Ok(s)
+    }
+
+    fn port_of(s: &Socket) -> u16 {
+        s.local_addr().unwrap().as_socket_ipv4().unwrap().port()
+    }
+
+    #[test]
+    fn unicast_bind_fails_when_another_listener_holds_the_port() {
+        let other = reuseaddr_socket(0).expect("bind other listener");
+        let port = port_of(&other);
+        assert!(
+            unicast_receiver_on(port).is_err(),
+            "shredtop must not share port {port} with a listener that set SO_REUSEADDR"
+        );
+    }
+
+    #[test]
+    fn another_listener_cannot_take_the_port_from_shredtop() {
+        let rx = unicast_receiver_on(0).expect("bind shredtop");
+        let port = port_of(&rx.socket);
+        assert!(
+            reuseaddr_socket(port).is_err(),
+            "a listener with SO_REUSEADDR must not take port {port} from shredtop"
+        );
     }
 }

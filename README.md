@@ -223,13 +223,17 @@ url = "http://127.0.0.1:8899"
 | `jetstream` | Jetstream. |
 
 **Running beside another listener on the same port (`unicast`).** shredtop
-binds `unicast` ports without `SO_REUSEPORT`, so it fails to start while
-another program (your own capture tool, a bot) holds the port. This is on
-purpose: with `SO_REUSEPORT` the kernel splits unicast datagrams between the
-sockets, so each program would see only part of the feed and both sets of
-numbers would be wrong. To benchmark, either stop the other listener for the
-run, or ask the provider to send a second copy of the feed to another port
-and point shredtop at that port.
+binds `unicast` ports without `SO_REUSEPORT` or `SO_REUSEADDR`, so it cannot
+bind a port another program (your own capture tool, a bot) already holds:
+that source logs `cannot bind ... is another program listening on this port?`
+and reports zero for the whole run, while the other sources keep going. The
+same holds the other way round: a program started after shredtop cannot take
+the port either. This is on purpose. With `SO_REUSEPORT` the kernel splits
+unicast datagrams between the sockets, and with `SO_REUSEADDR` on both sides
+Linux hands every datagram to the socket bound last; either way one program
+sees only part of the feed, or none of it, without any error. To benchmark,
+either stop the other listener for the run, or ask the provider to send a
+second copy of the feed to another port and point shredtop at that port.
 
 ### Optional per-source fields
 
@@ -428,6 +432,8 @@ Solana leaders distribute blocks as shreds — 1228-byte UDP packets carrying Re
 
 A shred race is the answer to: **which feed delivered the same `(slot, shred_index)` to this machine first, and by how many microseconds?**
 
+Data and coding (parity) shreds number their indexes separately, so data shred 5 and coding shred 5 of a slot are different shreds. The race keys on `(slot, shred_index, is_code)`, taken from the variant byte at offset 64, so a data shred only ever races the same data shred.
+
 This is measured at the kernel socket layer — before FEC reconstruction, before bincode deserialization, before any userspace processing whatsoever.
 
 ### Kernel timestamping
@@ -449,7 +455,7 @@ ShredReceiver hot loop (per feed)
   │
   │  recvmmsg → parse slot+idx from bytes [65:77]
   │
-  ├─► try_send(ShredArrival { source, slot, idx, recv_ns, src_ip })
+  ├─► try_send(ShredArrival { source, slot, idx, is_code, recv_ns, src_ip })
   │         │                                          ↑
   │         │                              CLOCK_REALTIME from SO_TIMESTAMPNS
   │         │
@@ -457,9 +463,9 @@ ShredReceiver hot loop (per feed)
   │         │                          sampling metric, not a correctness path
   │         ▼
   │   shred-race-proc thread
-  │     DashMap<(slot, idx), ShredFirstArrival>
+  │     DashMap<(slot, idx, is_code), ShredFirstArrival>
   │
-  │     On first arrival for (slot, idx):
+  │     On first arrival for (slot, idx, is_code):
   │       insert { arrivals: [(source, recv_ns, src_ip)], expected: N }
   │
   │     On subsequent arrivals (one per feed; repeats from a feed are ignored):
