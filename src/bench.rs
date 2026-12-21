@@ -70,6 +70,7 @@ pub fn run(
             "no sources configured — run `shredtop init > probe.toml` to create a config"
         );
     }
+    crate::config::check_udp_ports(&config.sources)?;
 
     eprintln!(
         "shredtop bench — running for {}s with {} source(s)...",

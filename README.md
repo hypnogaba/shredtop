@@ -235,6 +235,16 @@ sees only part of the feed, or none of it, without any error. To benchmark,
 either stop the other listener for the run, or ask the provider to send a
 second copy of the feed to another port and point shredtop at that port.
 
+**Two sources on one port.** A `unicast` source on the default `0.0.0.0`, or a
+`turbine` source, also receives multicast sent to its port. So shredtop
+refuses to start when such a source uses the same port number as a `shred`
+source, or when two `unicast`/`turbine` sources would bind the same address
+and port: one of them would get the other's packets, or none. Give the
+`unicast` source a different port, or set its `multicast_addr` to the local IP
+the relay sends to. Two `shred` sources may share a port. A `shred` source also
+listens on its DZ heartbeat port (`heartbeat_port`, `5765` if not set), and the
+check counts that port too.
+
 ### Optional per-source fields
 
 | Field | Default | Description |
@@ -360,7 +370,7 @@ rm -rf ~/shredtop probe.toml               # source and config
 
 ## Program Architecture
 
-shredtop runs as a background service writing structured metrics to `/var/log/shredtop.jsonl`. The CLI commands (`monitor`, `status`, `bench`) are readers — they parse that log and display it. The service and the display are completely decoupled.
+shredtop runs as a background service writing structured metrics to `/var/log/shredtop.jsonl`. `monitor` and `status` are readers: they parse that log and display it, so the service and the display are decoupled. `bench` is not a reader: it opens its own sources for the run. With a `unicast` source in the config, stop the service first (`shredtop service stop`), or `bench` cannot bind that port and reports zero for it.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐

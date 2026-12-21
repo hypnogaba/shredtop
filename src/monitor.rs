@@ -485,7 +485,7 @@ pub fn build_source(
                 .multicast_addr
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("source '{}': missing multicast_addr", name))?;
-            let port = entry.port.unwrap_or(20001);
+            let port = entry.port.unwrap_or(crate::config::DEFAULT_SHRED_PORT);
             let interface = entry
                 .interface
                 .clone()
@@ -564,7 +564,7 @@ pub fn build_source(
             })
         }
         "turbine" => {
-            let port = entry.port.unwrap_or(8002);
+            let port = entry.port.unwrap_or(crate::config::DEFAULT_TURBINE_PORT);
             Box::new(TurbineTxSource {
                 name,
                 port,
@@ -580,7 +580,7 @@ pub fn build_source(
                 .as_deref()
                 .unwrap_or("0.0.0.0")
                 .to_string();
-            let port = entry.port.unwrap_or(6000);
+            let port = entry.port.unwrap_or(crate::config::DEFAULT_UNICAST_PORT);
             Box::new(UnicastTxSource {
                 name,
                 addr,

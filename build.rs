@@ -83,7 +83,18 @@ fn main() {
     }
 
     let commit = match std::env::var("SHREDTOP_GIT_HASH") {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        // Goes into `cargo:` lines below, so allow only what a hash or a
+        // version label needs: a newline would add a directive of its own.
+        Ok(v) if !v.trim().is_empty() => {
+            let v = v.trim();
+            assert!(
+                v.len() <= 64
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-' | '_')),
+                "SHREDTOP_GIT_HASH must be at most 64 letters, digits or . + - _"
+            );
+            v.to_string()
+        }
         _ => match own_checkout
             .then(|| git(&["rev-parse", "--short=12", "HEAD"]))
             .flatten()

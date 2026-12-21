@@ -65,6 +65,7 @@ pub fn run(config: &ProbeConfig, interval_secs: u64, log_path: PathBuf) -> Resul
     if config.sources.is_empty() {
         anyhow::bail!("no sources configured — run `shredtop discover` first");
     }
+    crate::config::check_udp_ports(&config.sources)?;
 
     eprintln!(
         "shredtop run — {} source(s), logging to {} every {}s",

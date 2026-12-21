@@ -11,7 +11,7 @@ const DOWNLOAD_URL: &str =
     "https://github.com/malbeclabs/shredtop/releases/download/{tag}/shredtop";
 
 /// `"v2.1.1"` or `"2.1.1"` → `(2, 1, 1)`. `None` for anything else, such as
-/// a pre-release suffix, so an unexpected tag falls back to the old behaviour.
+/// a pre-release suffix: `upgrade` never installs a tag it cannot compare.
 fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     let mut it = s.strip_prefix('v').unwrap_or(s).split('.');
     let v = (
@@ -38,23 +38,32 @@ pub fn run() -> Result<()> {
     }
 
     let tag = latest.unwrap(); // safe: matched Ok above
-    if tag == format!("v{}", current) {
+    let (Some(have), Some(latest_v)) = (parse_version(current), parse_version(&tag)) else {
+        println!(
+            "{}",
+            color::yellow(&format!(
+                "Cannot compare {} with this build; not upgrading. Download it from \
+                 https://github.com/malbeclabs/shredtop/releases if you want it.",
+                tag
+            ))
+        );
+        return Ok(());
+    };
+    if latest_v == have {
         println!("{}", color::green("Already up to date."));
         return Ok(());
     }
     // A build from main can be ahead of the latest release; never replace it
     // with an older binary.
-    if let (Some(have), Some(latest_v)) = (parse_version(current), parse_version(&tag)) {
-        if latest_v <= have {
-            println!(
-                "{}",
-                color::green(&format!(
-                    "This build is newer than the latest release ({}); nothing to do.",
-                    tag
-                ))
-            );
-            return Ok(());
-        }
+    if latest_v < have {
+        println!(
+            "{}",
+            color::green(&format!(
+                "This build is newer than the latest release ({}); nothing to do.",
+                tag
+            ))
+        );
+        return Ok(());
     }
 
     println!("{}", color::cyan(&format!("Upgrading to {}...", tag)));
@@ -234,10 +243,13 @@ fn fetch_via_git_ls_remote() -> Result<String, String> {
         if line.ends_with("^{}") {
             continue;
         }
+        // Skip tags `upgrade` cannot compare, such as pre-releases: git sorts
+        // `v2.3.0-rc1` above `v2.3.0`.
         if let Some(tag) = line
             .split('\t')
             .nth(1)
             .and_then(|r| r.strip_prefix("refs/tags/"))
+            .filter(|t| parse_version(t).is_some())
         {
             return Ok(tag.to_string());
         }
